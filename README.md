@@ -12,9 +12,19 @@ Built with PySide6 for a native desktop experience on Windows, macOS, and Linux.
 - Drag-and-drop file loading
 - Batch processing with progress tracking
 - Multiple output resolution presets (1080p, 1440p, 4K, custom)
-- Before/after preview
-- Configurable output directory
-- Rate-limit aware (respects API throttling)
+- Source-image thumbnails with a per-image status (the result is saved to the output folder)
+- Configurable output directory; an existing file is never overwritten (a name already taken gets `-2`, `-3`, ...)
+- Requests are spaced about 1.1 seconds apart; a throttled (HTTP 429) or failed image is reported and the batch moves on (it is not retried automatically)
+- A network, API or file error on one image is reported for that image and never stops the batch from finishing
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest tests -q
+```
+
+The tests run the batch workers with a stubbed API: no key, network or window is needed.
 
 ## Setup
 

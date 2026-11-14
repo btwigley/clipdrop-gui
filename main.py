@@ -332,6 +332,36 @@ def collect_images(path: Path) -> List[Path]:
     return []
 
 
+def reserve_output_path(output_dir: Path, stem: str, suffix: str) -> Path:
+    """Claim a file name nothing else holds, before any paid request is made.
+
+    Tries "<stem><suffix>", then "<stem>-2<suffix>", "<stem>-3<suffix>", ...
+    and creates the file empty so a later image in the same batch, an earlier
+    run's output or another worker cannot take or overwrite it.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while True:
+        name = f"{stem}{suffix}" if n == 1 else f"{stem}-{n}{suffix}"
+        path = output_dir / name
+        try:
+            with open(path, "xb"):
+                return path
+        except FileExistsError:
+            n += 1
+
+
+def _release(path: Optional[Path]) -> None:
+    """Remove a reserved file that never received an image."""
+    if path is None:
+        return
+    try:
+        if path.exists() and path.stat().st_size == 0:
+            path.unlink()
+    except OSError:
+        pass
+
+
 # ── Worker Threads ───────────────────────────────────────────────────────────
 
 
@@ -368,62 +398,68 @@ class UncropWorker(QThread):
         failed = 0
         total = len(self.images)
 
-        for i, img_path in enumerate(self.images):
-            if self._stop_requested:
-                self.log.emit("Stopped by user.")
-                break
-
-            self.progress.emit(i, total)
-
-            try:
-                with Image.open(img_path) as img:
-                    src_w, src_h = img.size
-            except Exception as e:
-                self.image_done.emit(img_path.name, False, f"Cannot read: {e}")
-                failed += 1
-                continue
-
-            ext = compute_extensions(src_w, src_h, self.target_w, self.target_h)
-            warnings = validate_extensions(ext)
-
-            desc = (
-                f"{src_w}x{src_h} -> {self.target_w}x{self.target_h}  |  "
-                f"L={ext['extend_left']} R={ext['extend_right']} "
-                f"U={ext['extend_up']} D={ext['extend_down']}"
-            )
-            self.log.emit(f"{img_path.name}: {desc}")
-            for w in warnings:
-                self.log.emit(f"  WARNING: {w}")
-
-            img_bytes, info = call_uncrop_api(
-                img_path, ext, self.api_key, self.seed
-            )
-
-            if info.get("credits_remaining") is not None:
-                self.credits_update.emit(info["credits_remaining"])
-
-            if img_bytes is None:
-                status = info.get("status_code", "?")
-                error = info.get("error", "Unknown error")
-                self.image_done.emit(
-                    img_path.name, False, f"HTTP {status}: {error}"
-                )
-                failed += 1
-                if status == 402:
-                    self.log.emit("Out of credits — stopping.")
+        try:
+            for i, img_path in enumerate(self.images):
+                if self._stop_requested:
+                    self.log.emit("Stopped by user.")
                     break
-                continue
 
-            out_path = self.output_dir / f"{img_path.stem}_wallpaper.jpg"
-            out_path.write_bytes(img_bytes)
-            self.image_done.emit(img_path.name, True, str(out_path))
-            success += 1
+                self.progress.emit(i, total)
+                out_path = None
+                called_api = False
+                try:
+                    with Image.open(img_path) as img:
+                        src_w, src_h = img.size
 
-            if i < total - 1 and not self._stop_requested:
-                time.sleep(1.1)
+                    ext = compute_extensions(src_w, src_h, self.target_w, self.target_h)
+                    warnings = validate_extensions(ext)
 
-        self.progress.emit(total, total)
-        self.finished_all.emit(success, failed)
+                    desc = (
+                        f"{src_w}x{src_h} -> {self.target_w}x{self.target_h}  |  "
+                        f"L={ext['extend_left']} R={ext['extend_right']} "
+                        f"U={ext['extend_up']} D={ext['extend_down']}"
+                    )
+                    self.log.emit(f"{img_path.name}: {desc}")
+                    for w in warnings:
+                        self.log.emit(f"  WARNING: {w}")
+
+                    out_path = reserve_output_path(
+                        self.output_dir, f"{img_path.stem}_wallpaper", ".jpg"
+                    )
+                    called_api = True
+                    img_bytes, info = call_uncrop_api(
+                        img_path, ext, self.api_key, self.seed
+                    )
+
+                    if info.get("credits_remaining") is not None:
+                        self.credits_update.emit(info["credits_remaining"])
+
+                    if img_bytes is None:
+                        _release(out_path)
+                        status = info.get("status_code", "?")
+                        error = info.get("error", "Unknown error")
+                        self.image_done.emit(
+                            img_path.name, False, f"HTTP {status}: {error}"
+                        )
+                        failed += 1
+                        if status == 402:
+                            self.log.emit("Out of credits — stopping.")
+                            break
+                    else:
+                        out_path.write_bytes(img_bytes)
+                        self.image_done.emit(img_path.name, True, str(out_path))
+                        success += 1
+                except Exception as e:
+                    _release(out_path)
+                    self.image_done.emit(img_path.name, False, f"{type(e).__name__}: {e}")
+                    failed += 1
+
+                # Space every request out, failed or not (HTTP 429 included).
+                if called_api and i < total - 1 and not self._stop_requested:
+                    time.sleep(1.1)
+        finally:
+            self.progress.emit(total, total)
+            self.finished_all.emit(success, failed)
 
 
 class RemoveBgWorker(QThread):
@@ -459,43 +495,52 @@ class RemoveBgWorker(QThread):
         failed = 0
         total = len(self.images)
 
-        for i, img_path in enumerate(self.images):
-            if self._stop_requested:
-                self.log.emit("Stopped by user.")
-                break
-
-            self.progress.emit(i, total)
-            self.log.emit(f"{img_path.name}: Removing background...")
-
-            img_bytes, info = call_remove_bg_api(
-                img_path, self.api_key, self.accept_mime, self.transparency_handling
-            )
-
-            if info.get("credits_remaining") is not None:
-                self.credits_update.emit(info["credits_remaining"])
-
-            if img_bytes is None:
-                status = info.get("status_code", "?")
-                error = info.get("error", "Unknown error")
-                self.image_done.emit(
-                    img_path.name, False, f"HTTP {status}: {error}"
-                )
-                failed += 1
-                if status == 402:
-                    self.log.emit("Out of credits — stopping.")
+        try:
+            for i, img_path in enumerate(self.images):
+                if self._stop_requested:
+                    self.log.emit("Stopped by user.")
                     break
-                continue
 
-            out_path = self.output_dir / f"{img_path.stem}-transparent.{self.output_ext}"
-            out_path.write_bytes(img_bytes)
-            self.image_done.emit(img_path.name, True, str(out_path))
-            success += 1
+                self.progress.emit(i, total)
+                self.log.emit(f"{img_path.name}: Removing background...")
+                out_path = None
+                try:
+                    out_path = reserve_output_path(
+                        self.output_dir, f"{img_path.stem}-transparent", f".{self.output_ext}"
+                    )
+                    img_bytes, info = call_remove_bg_api(
+                        img_path, self.api_key, self.accept_mime, self.transparency_handling
+                    )
 
-            if i < total - 1 and not self._stop_requested:
-                time.sleep(1.1)
+                    if info.get("credits_remaining") is not None:
+                        self.credits_update.emit(info["credits_remaining"])
 
-        self.progress.emit(total, total)
-        self.finished_all.emit(success, failed)
+                    if img_bytes is None:
+                        _release(out_path)
+                        status = info.get("status_code", "?")
+                        error = info.get("error", "Unknown error")
+                        self.image_done.emit(
+                            img_path.name, False, f"HTTP {status}: {error}"
+                        )
+                        failed += 1
+                        if status == 402:
+                            self.log.emit("Out of credits — stopping.")
+                            break
+                    else:
+                        out_path.write_bytes(img_bytes)
+                        self.image_done.emit(img_path.name, True, str(out_path))
+                        success += 1
+                except Exception as e:
+                    _release(out_path)
+                    self.image_done.emit(img_path.name, False, f"{type(e).__name__}: {e}")
+                    failed += 1
+
+                # Space every request out, failed or not (HTTP 429 included).
+                if i < total - 1 and not self._stop_requested:
+                    time.sleep(1.1)
+        finally:
+            self.progress.emit(total, total)
+            self.finished_all.emit(success, failed)
 
 
 # ── Thumbnail Card ───────────────────────────────────────────────────────────
