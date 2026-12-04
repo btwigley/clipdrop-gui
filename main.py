@@ -17,7 +17,7 @@ import requests
 from dotenv import load_dotenv
 from PIL import Image
 from PySide6.QtCore import Qt, Signal, QThread, QSize
-from PySide6.QtGui import QPixmap, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QCloseEvent, QPixmap, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -658,11 +658,30 @@ class MainWindow(QMainWindow):
         self.rb_worker: Optional[RemoveBgWorker] = None
         self.rb_image_cards: Dict[str, ImageCard] = {}
         self.rb_images: List[Path] = []
+        self._closing = False
 
         load_dotenv(Path(__file__).parent / ".env")
         self._api_key = os.getenv("CLIPDROP_API_KEY", "")
 
         self._build_ui()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.uc_worker is None and self.rb_worker is None:
+            super().closeEvent(event)
+            return
+
+        event.ignore()
+        if self._closing:
+            return
+        self._closing = True
+        self._uc_stop_processing()
+        self._rb_stop_processing()
+        self.tabs.setEnabled(False)
+        self.statusBar().showMessage("Finishing the current images before closing...")
+
+    def _close_when_idle(self) -> None:
+        if self._closing and self.uc_worker is None and self.rb_worker is None:
+            self.close()
 
     # ── UI Construction ──────────────────────────────────────────────────
 
@@ -998,6 +1017,8 @@ class MainWindow(QMainWindow):
             self.uc_input_output.setText(folder)
 
     def _uc_on_files_dropped(self, paths: List[str]):
+        if self._closing or self.uc_worker is not None:
+            return
         all_images: list[Path] = []
         for p_str in paths:
             all_images.extend(collect_images(Path(p_str)))
@@ -1005,6 +1026,8 @@ class MainWindow(QMainWindow):
             self._uc_set_images(all_images)
 
     def _uc_set_images(self, paths: List[Path]):
+        if self._closing or self.uc_worker is not None:
+            return
         self._uc_clear_cards()
         self.uc_images = paths
 
@@ -1037,7 +1060,6 @@ class MainWindow(QMainWindow):
         self.uc_image_cards.clear()
 
     def _uc_clear_images(self):
-        self.uc_images.clear()
         self._uc_set_images([])
 
     def _uc_get_target_resolution(self) -> Tuple[int, int]:
@@ -1048,7 +1070,7 @@ class MainWindow(QMainWindow):
         return self.uc_input_w.value(), self.uc_input_h.value()
 
     def _uc_start_processing(self):
-        if not self.uc_images:
+        if self._closing or self.uc_worker is not None or not self.uc_images:
             return
         if not self._api_key:
             self._add_log("ERROR: No API key set in .env")
@@ -1065,6 +1087,7 @@ class MainWindow(QMainWindow):
         self.uc_btn_browse_files.setEnabled(False)
         self.uc_btn_browse_folder.setEnabled(False)
         self.uc_btn_clear.setEnabled(False)
+        self.uc_drop_zone.setAcceptDrops(False)
         self.uc_progress_bar.setVisible(True)
         self.uc_progress_bar.setMaximum(len(self.uc_images))
         self.uc_progress_bar.setValue(0)
@@ -1084,6 +1107,7 @@ class MainWindow(QMainWindow):
         self.uc_worker.image_done.connect(self._uc_on_image_done)
         self.uc_worker.credits_update.connect(self._on_credits_update)
         self.uc_worker.finished_all.connect(self._uc_on_finished)
+        self.uc_worker.finished.connect(self._uc_on_thread_finished)
         self.uc_worker.log.connect(self._add_log)
         self.uc_worker.start()
 
@@ -1113,16 +1137,23 @@ class MainWindow(QMainWindow):
 
     def _uc_on_finished(self, success: int, failed: int):
         self.uc_progress_bar.setValue(self.uc_progress_bar.maximum())
+        summary = f"[Uncrop] Done — {success} succeeded, {failed} failed"
+        self._add_log(summary)
+        if not self._closing:
+            self.statusBar().showMessage(summary)
+
+    def _uc_on_thread_finished(self):
+        self.uc_worker = None
+        if self._closing:
+            self._close_when_idle()
+            return
+        self.uc_drop_zone.setAcceptDrops(True)
         self.uc_btn_process.setEnabled(True)
         self.uc_btn_stop.setVisible(False)
         self.uc_btn_stop.setEnabled(True)
         self.uc_btn_browse_files.setEnabled(True)
         self.uc_btn_browse_folder.setEnabled(True)
         self.uc_btn_clear.setEnabled(True)
-        summary = f"[Uncrop] Done — {success} succeeded, {failed} failed"
-        self._add_log(summary)
-        self.statusBar().showMessage(summary)
-        self.uc_worker = None
 
     # ── Remove BG Tab — Slots ────────────────────────────────────────────
 
@@ -1147,6 +1178,8 @@ class MainWindow(QMainWindow):
             self.rb_input_output.setText(folder)
 
     def _rb_on_files_dropped(self, paths: List[str]):
+        if self._closing or self.rb_worker is not None:
+            return
         all_images: list[Path] = []
         for p_str in paths:
             all_images.extend(collect_images(Path(p_str)))
@@ -1154,6 +1187,8 @@ class MainWindow(QMainWindow):
             self._rb_set_images(all_images)
 
     def _rb_set_images(self, paths: List[Path]):
+        if self._closing or self.rb_worker is not None:
+            return
         self._rb_clear_cards()
         self.rb_images = paths
 
@@ -1186,11 +1221,10 @@ class MainWindow(QMainWindow):
         self.rb_image_cards.clear()
 
     def _rb_clear_images(self):
-        self.rb_images.clear()
         self._rb_set_images([])
 
     def _rb_start_processing(self):
-        if not self.rb_images:
+        if self._closing or self.rb_worker is not None or not self.rb_images:
             return
         if not self._api_key:
             self._add_log("ERROR: No API key set in .env")
@@ -1211,6 +1245,7 @@ class MainWindow(QMainWindow):
         self.rb_btn_browse_files.setEnabled(False)
         self.rb_btn_browse_folder.setEnabled(False)
         self.rb_btn_clear.setEnabled(False)
+        self.rb_drop_zone.setAcceptDrops(False)
         self.rb_progress_bar.setVisible(True)
         self.rb_progress_bar.setMaximum(len(self.rb_images))
         self.rb_progress_bar.setValue(0)
@@ -1231,6 +1266,7 @@ class MainWindow(QMainWindow):
         self.rb_worker.image_done.connect(self._rb_on_image_done)
         self.rb_worker.credits_update.connect(self._on_credits_update)
         self.rb_worker.finished_all.connect(self._rb_on_finished)
+        self.rb_worker.finished.connect(self._rb_on_thread_finished)
         self.rb_worker.log.connect(self._add_log)
         self.rb_worker.start()
 
@@ -1260,16 +1296,23 @@ class MainWindow(QMainWindow):
 
     def _rb_on_finished(self, success: int, failed: int):
         self.rb_progress_bar.setValue(self.rb_progress_bar.maximum())
+        summary = f"[Remove BG] Done — {success} succeeded, {failed} failed"
+        self._add_log(summary)
+        if not self._closing:
+            self.statusBar().showMessage(summary)
+
+    def _rb_on_thread_finished(self):
+        self.rb_worker = None
+        if self._closing:
+            self._close_when_idle()
+            return
+        self.rb_drop_zone.setAcceptDrops(True)
         self.rb_btn_process.setEnabled(True)
         self.rb_btn_stop.setVisible(False)
         self.rb_btn_stop.setEnabled(True)
         self.rb_btn_browse_files.setEnabled(True)
         self.rb_btn_browse_folder.setEnabled(True)
         self.rb_btn_clear.setEnabled(True)
-        summary = f"[Remove BG] Done — {success} succeeded, {failed} failed"
-        self._add_log(summary)
-        self.statusBar().showMessage(summary)
-        self.rb_worker = None
 
 
 # ── Entry Point ──────────────────────────────────────────────────────────────
