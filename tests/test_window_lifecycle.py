@@ -101,3 +101,33 @@ def test_closing_waits_for_each_active_tab_to_finish_its_current_save(batch):
     assert calls == {"uc": images[:1], "rb": images[:1]}
     assert [file.read_bytes() for file in outputs["uc"].iterdir()] == [b"uc"]
     assert [file.read_bytes() for file in outputs["rb"].iterdir()] == [b"rb"]
+
+
+def test_duplicate_names_keep_their_own_result_cards(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "load_dotenv", lambda *_: None)
+    monkeypatch.setenv("CLIPDROP_API_KEY", "offline-test-key")
+    paths = [tmp_path / folder / "same.png" for folder in ("first", "second")]
+    for image in paths:
+        image.parent.mkdir()
+        Image.new("RGB", (8, 8), "white").save(image)
+    def provider(image, *_args):
+        if image == paths[0]:
+            return None, {"status_code": 503}
+        return b"second", {"status_code": 200}
+    monkeypatch.setattr(main, "call_remove_bg_api", provider)
+    window = main.MainWindow()
+    try:
+        window.show()
+        window.tabs.setCurrentIndex(1)
+        window._rb_set_images(paths)
+        window.rb_input_output.setText(str(tmp_path / "out"))
+        window.rb_btn_process.click()
+        active = window.rb_worker
+        assert active.wait(5000)
+        QTest.qWait(30)
+        assert [card.status_label.text() for card in window.rb_image_cards.values()] == ["Failed", "Done"]
+        window.rb_btn_clear.click()
+        assert window.rb_scroll_layout.count() == 1
+    finally:
+        window.close()
+        app.processEvents()

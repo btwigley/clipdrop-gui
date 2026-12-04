@@ -123,7 +123,10 @@ def test_write_failure_reports_and_finishes_once(tmp_path, monkeypatch):
     img = _image(tmp_path / "photo.jpg")
     monkeypatch.setattr(main, "call_remove_bg_api", lambda *a, **k: (b"ok", {"status_code": 200}))
 
+    write_bytes = Path.write_bytes
+
     def broken_write(self, data):
+        write_bytes(self, data[:1])
         raise OSError("synthetic disk full")
 
     monkeypatch.setattr(Path, "write_bytes", broken_write)
@@ -132,3 +135,4 @@ def test_write_failure_reports_and_finishes_once(tmp_path, monkeypatch):
     worker.run()
     assert seen["finished"] == [(0, 1)]
     assert seen["done"][0][1] is False
+    assert list((tmp_path / "out").iterdir()) == []

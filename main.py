@@ -9,6 +9,7 @@ Dependencies: PySide6, requests, Pillow, python-dotenv
 
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -351,6 +352,19 @@ def reserve_output_path(output_dir: Path, stem: str, suffix: str) -> Path:
             n += 1
 
 
+def save_result(path: Path, image_bytes: bytes) -> None:
+    """Publish a complete image beside the reserved name."""
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".part", dir=path.parent)
+    stage = Path(name)
+    try:
+        os.close(fd)
+        if stage.write_bytes(image_bytes) != len(image_bytes):
+            raise OSError("Could not write the complete image.")
+        stage.replace(path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
 def _release(path: Optional[Path]) -> None:
     """Remove a reserved file that never received an image."""
     if path is None:
@@ -367,7 +381,7 @@ def _release(path: Optional[Path]) -> None:
 
 class UncropWorker(QThread):
     progress = Signal(int, int)
-    image_done = Signal(str, bool, str)
+    image_done = Signal(int, bool, str)
     credits_update = Signal(str)
     finished_all = Signal(int, int)
     log = Signal(str)
@@ -439,19 +453,19 @@ class UncropWorker(QThread):
                         status = info.get("status_code", "?")
                         error = info.get("error", "Unknown error")
                         self.image_done.emit(
-                            img_path.name, False, f"HTTP {status}: {error}"
+                            i, False, f"HTTP {status}: {error}"
                         )
                         failed += 1
                         if status == 402:
                             self.log.emit("Out of credits — stopping.")
                             break
                     else:
-                        out_path.write_bytes(img_bytes)
-                        self.image_done.emit(img_path.name, True, str(out_path))
+                        save_result(out_path, img_bytes)
+                        self.image_done.emit(i, True, str(out_path))
                         success += 1
                 except Exception as e:
                     _release(out_path)
-                    self.image_done.emit(img_path.name, False, f"{type(e).__name__}: {e}")
+                    self.image_done.emit(i, False, f"{type(e).__name__}: {e}")
                     failed += 1
 
                 # Space every request out, failed or not (HTTP 429 included).
@@ -464,7 +478,7 @@ class UncropWorker(QThread):
 
 class RemoveBgWorker(QThread):
     progress = Signal(int, int)
-    image_done = Signal(str, bool, str)
+    image_done = Signal(int, bool, str)
     credits_update = Signal(str)
     finished_all = Signal(int, int)
     log = Signal(str)
@@ -520,19 +534,19 @@ class RemoveBgWorker(QThread):
                         status = info.get("status_code", "?")
                         error = info.get("error", "Unknown error")
                         self.image_done.emit(
-                            img_path.name, False, f"HTTP {status}: {error}"
+                            i, False, f"HTTP {status}: {error}"
                         )
                         failed += 1
                         if status == 402:
                             self.log.emit("Out of credits — stopping.")
                             break
                     else:
-                        out_path.write_bytes(img_bytes)
-                        self.image_done.emit(img_path.name, True, str(out_path))
+                        save_result(out_path, img_bytes)
+                        self.image_done.emit(i, True, str(out_path))
                         success += 1
                 except Exception as e:
                     _release(out_path)
-                    self.image_done.emit(img_path.name, False, f"{type(e).__name__}: {e}")
+                    self.image_done.emit(i, False, f"{type(e).__name__}: {e}")
                     failed += 1
 
                 # Space every request out, failed or not (HTTP 429 included).
@@ -573,6 +587,7 @@ class ImageCard(QFrame):
         info_col = QVBoxLayout()
         info_col.setSpacing(2)
         name = QLabel(image_path.name)
+        name.setToolTip(str(image_path.parent))
         name.setStyleSheet("font-weight: 600; font-size: 12px; color: #d0d0e8;")
         try:
             with Image.open(image_path) as im:
@@ -652,11 +667,11 @@ class MainWindow(QMainWindow):
         self.resize(720, 860)
 
         self.uc_worker: Optional[UncropWorker] = None
-        self.uc_image_cards: Dict[str, ImageCard] = {}
+        self.uc_image_cards: Dict[int, ImageCard] = {}
         self.uc_images: List[Path] = []
 
         self.rb_worker: Optional[RemoveBgWorker] = None
-        self.rb_image_cards: Dict[str, ImageCard] = {}
+        self.rb_image_cards: Dict[int, ImageCard] = {}
         self.rb_images: List[Path] = []
         self._closing = False
 
@@ -1041,9 +1056,9 @@ class MainWindow(QMainWindow):
             return
 
         self.uc_scroll_area.setVisible(True)
-        for p in paths:
+        for index, p in enumerate(paths):
             card = ImageCard(p)
-            self.uc_image_cards[p.name] = card
+            self.uc_image_cards[index] = card
             self.uc_scroll_layout.insertWidget(
                 self.uc_scroll_layout.count() - 1, card
             )
@@ -1121,15 +1136,16 @@ class MainWindow(QMainWindow):
         self.uc_progress_bar.setValue(current)
         if current < total and current < len(self.uc_images):
             name = self.uc_images[current].name
-            card = self.uc_image_cards.get(name)
+            card = self.uc_image_cards.get(current)
             if card:
                 card.set_processing()
             self.statusBar().showMessage(
                 f"Uncrop {current + 1}/{total}: {name}"
             )
 
-    def _uc_on_image_done(self, filename: str, success: bool, message: str):
-        card = self.uc_image_cards.get(filename)
+    def _uc_on_image_done(self, index: int, success: bool, message: str):
+        card = self.uc_image_cards.get(index)
+        filename = self.uc_images[index].name
         if card:
             card.set_status(success, message)
         status = "Done" if success else f"Failed: {message}"
@@ -1202,9 +1218,9 @@ class MainWindow(QMainWindow):
             return
 
         self.rb_scroll_area.setVisible(True)
-        for p in paths:
+        for index, p in enumerate(paths):
             card = ImageCard(p)
-            self.rb_image_cards[p.name] = card
+            self.rb_image_cards[index] = card
             self.rb_scroll_layout.insertWidget(
                 self.rb_scroll_layout.count() - 1, card
             )
@@ -1280,15 +1296,16 @@ class MainWindow(QMainWindow):
         self.rb_progress_bar.setValue(current)
         if current < total and current < len(self.rb_images):
             name = self.rb_images[current].name
-            card = self.rb_image_cards.get(name)
+            card = self.rb_image_cards.get(current)
             if card:
                 card.set_processing()
             self.statusBar().showMessage(
                 f"Remove BG {current + 1}/{total}: {name}"
             )
 
-    def _rb_on_image_done(self, filename: str, success: bool, message: str):
-        card = self.rb_image_cards.get(filename)
+    def _rb_on_image_done(self, index: int, success: bool, message: str):
+        card = self.rb_image_cards.get(index)
+        filename = self.rb_images[index].name
         if card:
             card.set_status(success, message)
         status = "Done" if success else f"Failed: {message}"
